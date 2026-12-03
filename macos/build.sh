@@ -23,9 +23,15 @@ cp -R Resources/*.lproj "$OUT/Contents/Resources/"
 # Assina com um certificado estável (Apple Development do Xcode) quando existir: assim as permissões
 # de Gravação de Tela / Acessibilidade continuam valendo depois de recompilar. Sem certificado, usa ad-hoc
 # (o macOS então pede as permissões de novo a cada nova compilação). Dá para forçar com SIGN_IDENTITY=...
-IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')}"
+# Prefere o Developer ID (o único que a Apple aceita para notarizar) e cai para o Apple Development.
+IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+IDENTITY="${SIGN_IDENTITY:-$(echo "$IDENTITIES" | awk -F'"' '/Developer ID Application/ {print $2; exit}')}"
+IDENTITY="${IDENTITY:-$(echo "$IDENTITIES" | awk -F'"' '/Apple Development/ {print $2; exit}')}"
 if [ -n "$IDENTITY" ]; then
-  codesign --force --options runtime --sign "$IDENTITY" --identifier local.copypaste.app \
+  # --timestamp é exigido pela notarização; só faz sentido com Developer ID (precisa de internet).
+  TS=--timestamp=none
+  [[ "$IDENTITY" == Developer\ ID* ]] && TS=--timestamp
+  codesign --force --options runtime $TS --sign "$IDENTITY" --identifier local.copypaste.app \
     --entitlements Resources/CopyPaste.entitlements "$OUT"
   echo "🔏 Assinado com: $IDENTITY"
 else
