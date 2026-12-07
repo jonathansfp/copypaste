@@ -194,7 +194,9 @@ function paint() {
       }
     }
     // Tamanho em pixels reais
-    const label = `${Math.round(sel.w * st.scale)} × ${Math.round(sel.h * st.scale)}`;
+    let label = `${Math.round(sel.w * st.scale)} × ${Math.round(sel.h * st.scale)}`;
+    if (st.phase === 'select') label += '   ·   ' + tr('Segure espaço para mover');
+    else if (st.phase === 'edit' && st.mode !== 'screen' && !docShapes().length) label += '   ·   ' + tr('Espaço + arraste move a área');
     ctx.font = `600 12px ${S.FONTS.system}`;
     const tw = ctx.measureText(label).width + 14;
     const ly = sel.y > 26 ? sel.y - 24 : sel.y + 6, lx = Math.min(sel.x, W - tw - 4);
@@ -296,6 +298,17 @@ function selHandles(r) {
   return [[x, y], [x + w / 2, y], [x + w, y], [x + w, y + h / 2], [x + w, y + h], [x + w / 2, y + h], [x, y + h], [x, y + h / 2]];
 }
 function handleAt(list, x, y, tol = 8) { return list.findIndex(([hx, hy]) => Math.abs(hx - x) <= tol && Math.abs(hy - y) <= tol); }
+// Alça da área selecionada: as 8 alças ou qualquer ponto de uma borda (1 cima, 3 direita, 5 baixo, 7 esquerda).
+function selHandleAt(r, x, y, tol = 5) {
+  const hi = handleAt(selHandles(r), x, y);
+  if (hi >= 0) return hi;
+  const alongX = x > r.x - tol && x < r.x + r.w + tol, alongY = y > r.y - tol && y < r.y + r.h + tol;
+  if (alongX && Math.abs(y - r.y) <= tol) return 1;
+  if (alongY && Math.abs(x - r.x - r.w) <= tol) return 3;
+  if (alongX && Math.abs(y - r.y - r.h) <= tol) return 5;
+  if (alongY && Math.abs(x - r.x) <= tol) return 7;
+  return -1;
+}
 function resizeRect(o, idx, dx, dy) {
   let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
   if ([0, 6, 7].includes(idx)) x0 += dx;
@@ -355,11 +368,11 @@ cv.addEventListener('pointerdown', e => {
   if (!isBoard()) {
     if (st.phase === 'choose') { st.drag = { type: 'newsel', start: p, cur: p }; st.phase = 'select'; st.sel = { x: p[0], y: p[1], w: 0, h: 0 }; hideBars(); render(); return; }
     if (st.phase === 'edit' && st.mode !== 'screen') {
-      const hi = handleAt(selHandles(st.sel), p[0], p[1]);
+      // Espaço ou Ctrl + arrastar move a área de qualquer ponto (as anotações vão junto).
+      if (st.space || e.ctrlKey || e.metaKey) { st.drag = { type: 'selmove', orig: { ...st.sel }, start: p, saved: false }; return; }
+      const hi = selHandleAt(st.sel, p[0], p[1]);
       if (hi >= 0 && !(st.tool !== 'select' && shapeAt(p[0], p[1]))) { st.drag = { type: 'selresize', idx: hi, orig: { ...st.sel }, start: p }; return; }
-      if (e.ctrlKey || e.metaKey || isRecord()) {
-        if (inside(st.sel, p[0], p[1]) || e.ctrlKey || e.metaKey) { st.drag = { type: 'selmove', orig: { ...st.sel }, start: p }; return; }
-      }
+      if (isRecord() && inside(st.sel, p[0], p[1])) { st.drag = { type: 'selmove', orig: { ...st.sel }, start: p, saved: false }; return; }
       if (!inside(st.sel, p[0], p[1]) && (isRecord() || !docShapes().length)) {
         st.drag = { type: 'newsel', start: p, cur: p }; st.phase = 'select'; st.sel = { x: p[0], y: p[1], w: 0, h: 0 }; hideBars(); render(); return;
       }
@@ -382,8 +395,9 @@ cv.addEventListener('pointerdown', e => {
       syncStyleFromSelection(); render(); return;
     }
     if (!e.shiftKey) st.selected.clear();
-    if (!isBoard() && st.mode !== 'screen' && inside(st.sel, p[0], p[1]) && !docShapes().length) {
-      st.drag = { type: 'selmove', orig: { ...st.sel }, start: p }; render(); return;
+    // Com a ferramenta de seleção, arrastar um espaço vazio da área move a área (Shift ainda faz o laço).
+    if (!isBoard() && st.mode !== 'screen' && inside(st.sel, p[0], p[1]) && !e.shiftKey) {
+      st.drag = { type: 'selmove', orig: { ...st.sel }, start: p, saved: false }; render(); return;
     }
     st.drag = { type: 'marquee', start: p, cur: p }; render(); return;
   }
@@ -428,10 +442,19 @@ cv.addEventListener('pointermove', e => {
     return;
   }
   switch (d.type) {
-    case 'newsel': d.cur = p; st.sel = clampSel(rectFrom(d.start, p)); break;
+    case 'newsel':
+      // Segurando espaço, a área que está sendo desenhada anda junto com o ponteiro.
+      if (st.space) d.start = [Math.max(0, Math.min(W, d.start[0] + p[0] - d.cur[0])), Math.max(0, Math.min(H, d.start[1] + p[1] - d.cur[1]))];
+      d.cur = p; st.sel = clampSel(rectFrom(d.start, p)); break;
     case 'selmove': {
-      const o = d.orig;
+      const o = d.orig, prev = st.sel;
       st.sel = { x: Math.max(0, Math.min(W - o.w, o.x + p[0] - d.start[0])), y: Math.max(0, Math.min(H - o.h, o.y + p[1] - d.start[1])), w: o.w, h: o.h };
+      const dx = st.sel.x - prev.x, dy = st.sel.y - prev.y;
+      if ((dx || dy) && docShapes().length) {
+        if (!d.saved) { checkpoint(); d.saved = true; }
+        for (const s of docShapes()) S.move(s, dx, dy);
+        pixCache.clear();
+      }
       placeBars(); break;
     }
     case 'selresize': st.sel = clampSel(resizeRect(d.orig, d.idx, p[0] - d.start[0], p[1] - d.start[1])); placeBars(); break;
@@ -544,9 +567,10 @@ function erase(p) {
 function updateCursor(p) {
   let c = 'crosshair';
   if (!isBoard() && st.phase === 'edit' && st.sel && st.mode !== 'screen') {
-    const hi = handleAt(selHandles(st.sel), p[0], p[1]);
-    if (hi >= 0) c = ['nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize'][hi];
-    else if (isRecord() && inside(st.sel, p[0], p[1])) c = 'move';
+    const hi = selHandleAt(st.sel, p[0], p[1]);
+    if (st.space) { cv.style.cursor = 'move'; return; }
+    if (hi >= 0 && !(st.tool !== 'select' && shapeAt(p[0], p[1]))) { cv.style.cursor = ['nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize'][hi]; return; }
+    if (isRecord() && inside(st.sel, p[0], p[1])) c = 'move';
   }
   if (canDraw()) {
     if (st.tool === 'select') c = shapeAt(p[0], p[1]) ? 'move' : 'default';
@@ -1017,8 +1041,17 @@ async function pasteFromClipboard() {
 
 // ───────────────────────── teclado ─────────────────────────
 
+// Espaço segurado: arrastar move a área (como na captura do macOS).
+addEventListener('keyup', e => { if (e.code === 'Space') { st.space = false; if (st.mouse.in) updateCursor([st.mouse.x, st.mouse.y]); } });
+addEventListener('blur', () => { st.space = false; });
+
 addEventListener('keydown', e => {
   if (st.editing) return;
+  if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey && !isBoard()) {
+    e.preventDefault();
+    if (!st.space) { st.space = true; if (st.mouse.in && st.phase === 'edit') updateCursor([st.mouse.x, st.mouse.y]); }
+    return;
+  }
   const ctrl = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   if (e.key === 'Escape') {
     e.preventDefault();

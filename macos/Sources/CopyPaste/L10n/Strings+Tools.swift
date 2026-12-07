@@ -15,6 +15,8 @@ let l10nTools: [String: [String]] = [
     "Clique para capturar esta janela · arraste para escolher a área": ["Click to capture this window · drag to choose an area", "Haz clic para capturar esta ventana · arrastra para elegir el área"],
     "Arraste para selecionar · clique numa janela · ⎋ cancela · C copia a cor do pixel": ["Drag to select · click a window · ⎋ cancels · C copies the pixel color", "Arrastra para seleccionar · haz clic en una ventana · ⎋ cancela · C copia el color del píxel"],
     "Cor %@ copiada": ["Color %@ copied", "Color %@ copiado"],
+    "Segure espaço para mover": ["Hold space to move", "Mantén espacio para mover"],
+    "Espaço + arraste move a área": ["Space + drag moves the area", "Espacio + arrastrar mueve el área"],
     "Desfazer (⌘Z)": ["Undo (⌘Z)", "Deshacer (⌘Z)"],
     "Refazer (⇧⌘Z)": ["Redo (⇧⌘Z)", "Rehacer (⇧⌘Z)"],
     "Copiar o texto da imagem (OCR) — ⌘T": ["Copy text from image (OCR) — ⌘T", "Copiar el texto de la imagen (OCR) — ⌘T"],

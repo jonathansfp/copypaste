@@ -148,7 +148,7 @@ class CanvasView: NSView, NSTextViewDelegate {
                 CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.minX, y: r.midY)]
     }
 
-    private func handleHit(_ p: CGPoint) -> (Shape, Int)? {
+    func handleHit(_ p: CGPoint) -> (Shape, Int)? {
         guard model.selection.count == 1, let s = model.selectedShapes.first else { return nil }
         for (i, h) in handles(for: s).enumerated() where hypot(h.x - p.x, h.y - p.y) <= 8 {
             return (s, i)
@@ -386,15 +386,18 @@ class CanvasView: NSView, NSTextViewDelegate {
 
     // MARK: Cursor
 
-    override func resetCursorRects() {
-        let cursor: NSCursor
+    /// Cursor for the active tool inside the drawing area.
+    var toolCursor: NSCursor {
         switch model.tool {
-        case .select: cursor = .arrow
-        case .draw(.text): cursor = .iBeam
-        case .eraser: cursor = .disappearingItem
-        default: cursor = .crosshair
+        case .select: return .arrow
+        case .draw(.text): return .iBeam
+        case .eraser: return .disappearingItem
+        default: return .crosshair
         }
-        addCursorRect(area, cursor: cursor)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(area, cursor: toolCursor)
     }
 
     // MARK: Keyboard

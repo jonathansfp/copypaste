@@ -215,6 +215,8 @@ const D = {
   'Fechar o quadro (Esc) — o desenho fica guardado': ['Close the board (Esc) — the drawing is kept', 'Cerrar la pizarra (Esc) — el dibujo se conserva'],
   'Selecione a área que será gravada · clique numa janela ou em qualquer lugar para a tela inteira · Esc para sair': ['Select the area to record · click a window, or anywhere for the full screen · Esc to exit', 'Selecciona el área que se grabará · haz clic en una ventana o en cualquier lugar para la pantalla completa · Esc para salir'],
   'Arraste para selecionar · clique numa janela · C copia a cor · Esc para sair': ['Drag to select · click a window · C copies the color · Esc to exit', 'Arrastra para seleccionar · haz clic en una ventana · C copia el color · Esc para salir'],
+  'Segure espaço para mover': ['Hold space to move', 'Mantén espacio para mover'],
+  'Espaço + arraste move a área': ['Space + drag moves the area', 'Espacio + arrastrar mueve el área'],
   'Gravar': ['Record', 'Grabar'],
   'Começar a gravar (Enter)': ['Start recording (Enter)', 'Empezar a grabar (Enter)'],
   'Tela inteira': ['Full screen', 'Pantalla completa'],

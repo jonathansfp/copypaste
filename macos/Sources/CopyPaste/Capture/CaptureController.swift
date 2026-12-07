@@ -360,7 +360,7 @@ final class CaptureCanvasView: CanvasView {
     weak var root: CaptureRootView?
     var windowRects: [CGRect] = []
     var showsMagnifier = true
-    private(set) var phase: Phase = .choosing
+    private(set) var phase: Phase = .choosing { didSet { window?.invalidateCursorRects(for: self) } }
     private(set) var selection: CGRect? {
         didSet { drawingArea = selection ?? CGRect(x: -10, y: -10, width: 1, height: 1) }
     }
@@ -369,6 +369,9 @@ final class CaptureCanvasView: CanvasView {
     private var resizingHandle: Int?
     private var resizeOrigin: CGRect = .zero
     private var movingSelectionFrom: CGPoint?
+    private var lastDragPoint: CGPoint?
+    /// Space held: dragging moves the area instead of drawing it (as in the macOS screenshot tool).
+    private var spaceDown = false
     private var tracking: NSTrackingArea?
 
     override init(model: CanvasModel) {
@@ -461,7 +464,13 @@ final class CaptureCanvasView: CanvasView {
                 ctx.stroke(r)
             }
         }
-        drawSizeLabel(for: sel, hint: nil)
+        let hint: String?
+        switch phase {
+        case .selecting: hint = L("Segure espaço para mover")
+        case .editing where model.shapes.isEmpty: hint = L("Espaço + arraste move a área")
+        default: hint = nil
+        }
+        drawSizeLabel(for: sel, hint: hint)
     }
 
     private func drawSizeLabel(for r: CGRect, hint: String?) {
@@ -499,6 +508,40 @@ final class CaptureCanvasView: CanvasView {
          CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.minX, y: r.midY)]
     }
 
+    /// Selection handle under the point: the 8 grips, or anywhere along an edge (1 top, 3 right, 5 bottom, 7 left).
+    private func selectionHandle(at p: CGPoint, in sel: CGRect) -> Int? {
+        if let i = selectionHandles(sel).firstIndex(where: { hypot($0.x - p.x, $0.y - p.y) <= 7 }) { return i }
+        let b: CGFloat = 5
+        let alongX = p.x > sel.minX - b && p.x < sel.maxX + b
+        let alongY = p.y > sel.minY - b && p.y < sel.maxY + b
+        if alongX && abs(p.y - sel.minY) <= b { return 1 }
+        if alongY && abs(p.x - sel.maxX) <= b { return 3 }
+        if alongX && abs(p.y - sel.maxY) <= b { return 5 }
+        if alongY && abs(p.x - sel.minX) <= b { return 7 }
+        return nil
+    }
+
+    override func resetCursorRects() {
+        guard phase == .editing, let sel = selection else { return super.resetCursorRects() }
+        let b: CGFloat = 5, c: CGFloat = 8
+        // Edges resize; corners keep the crosshair; the inside follows the tool (or moves, when recording).
+        addCursorRect(sel.insetBy(dx: b, dy: b), cursor: root?.mode == .record ? .openHand : toolCursor)
+        let horiz = NSCursor.resizeUpDown, vert = NSCursor.resizeLeftRight
+        addCursorRect(CGRect(x: sel.minX + c, y: sel.minY - b, width: max(0, sel.width - 2 * c), height: 2 * b), cursor: horiz)
+        addCursorRect(CGRect(x: sel.minX + c, y: sel.maxY - b, width: max(0, sel.width - 2 * c), height: 2 * b), cursor: horiz)
+        addCursorRect(CGRect(x: sel.minX - b, y: sel.minY + c, width: 2 * b, height: max(0, sel.height - 2 * c)), cursor: vert)
+        addCursorRect(CGRect(x: sel.maxX - b, y: sel.minY + c, width: 2 * b, height: max(0, sel.height - 2 * c)), cursor: vert)
+        for h in [selectionHandles(sel)[0], selectionHandles(sel)[2], selectionHandles(sel)[4], selectionHandles(sel)[6]] {
+            addCursorRect(CGRect(x: h.x - c, y: h.y - c, width: 2 * c, height: 2 * c), cursor: .crosshair)
+        }
+    }
+
+    private func beginMovingSelection(at p: CGPoint) {
+        commitText()
+        movingSelectionFrom = p
+        NSCursor.closedHand.set()
+    }
+
     // MARK: Mouse
 
     private func rawPoint(_ e: NSEvent) -> CGPoint {
@@ -517,11 +560,6 @@ final class CaptureCanvasView: CanvasView {
     override func mouseMoved(with e: NSEvent) {
         let p = rawPoint(e)
         hover(p)
-        if phase == .editing, let sel = selection {
-            if selectionHandles(sel).contains(where: { hypot($0.x - p.x, $0.y - p.y) <= 7 }) {
-                NSCursor.crosshair.set()
-            }
-        }
     }
 
     override func mouseExited(with e: NSEvent) { root?.updateMagnifier(at: nil) }
@@ -537,12 +575,20 @@ final class CaptureCanvasView: CanvasView {
         case .choosing:
             root?.controller.selectionStarted(in: window as! CaptureWindow)
             selStart = p
+            lastDragPoint = p
             phase = .selecting
         case .selecting:
             break
         case .editing:
             guard let sel = selection else { return }
-            if let i = selectionHandles(sel).firstIndex(where: { hypot($0.x - p.x, $0.y - p.y) <= 7 }) {
+            let overShape = topShape(at: p) != nil || handleHit(p) != nil
+            // Space or ⌘ + drag moves the area from anywhere (⌘ leaves shapes to the canvas).
+            if spaceDown || (e.modifierFlags.contains(.command) && !overShape) {
+                beginMovingSelection(at: p)
+                return
+            }
+            // Grips and edges resize; an edge over a shape leaves the shape to the canvas.
+            if let i = selectionHandle(at: p, in: sel), i % 2 == 0 || !overShape {
                 commitText()
                 resizingHandle = i
                 resizeOrigin = sel
@@ -554,16 +600,19 @@ final class CaptureCanvasView: CanvasView {
                     selection = nil
                     root?.selectionDidChange()
                     selStart = p
+                    lastDragPoint = p
                     phase = .selecting
-                } else if e.modifierFlags.contains(.command) || model.tool == .select {
-                    movingSelectionFrom = p
+                } else if model.tool == .select {
+                    beginMovingSelection(at: p)
                 } else {
                     commitText()
                 }
                 return
             }
-            if e.modifierFlags.contains(.command), topShape(at: p) == nil {
-                movingSelectionFrom = p
+            // Recording has nothing to draw; with the select tool, empty space grabs the area (⇧ still marquees).
+            if root?.mode == .record || (model.tool == .select && !overShape && !e.modifierFlags.contains(.shift) && e.clickCount == 1) {
+                model.selection = []
+                beginMovingSelection(at: p)
                 return
             }
             super.mouseDown(with: e)
@@ -576,6 +625,12 @@ final class CaptureCanvasView: CanvasView {
         case .choosing:
             break
         case .selecting:
+            if spaceDown, let last = lastDragPoint {
+                // Move the area being drawn, keeping its size.
+                selStart.x = min(max(0, selStart.x + p.x - last.x), bounds.maxX)
+                selStart.y = min(max(0, selStart.y + p.y - last.y), bounds.maxY)
+            }
+            lastDragPoint = p
             var r = CGRect(x: min(selStart.x, p.x), y: min(selStart.y, p.y), width: abs(p.x - selStart.x), height: abs(p.y - selStart.y))
             if e.modifierFlags.contains(.shift) { let d = max(r.width, r.height); r.size = CGSize(width: d, height: d) }
             selection = r.width > 0 || r.height > 0 ? r.intersection(bounds) : nil
@@ -621,6 +676,7 @@ final class CaptureCanvasView: CanvasView {
                 resizingHandle = nil
                 movingSelectionFrom = nil
                 root?.layoutBars()
+                window?.invalidateCursorRects(for: self)
                 return
             }
             super.mouseUp(with: e)
@@ -645,9 +701,18 @@ final class CaptureCanvasView: CanvasView {
 
     // MARK: Keys
 
+    override func keyUp(with e: NSEvent) {
+        if e.keyCode == 49 { spaceDown = false }
+        super.keyUp(with: e)
+    }
+
     private func captureKey(_ e: NSEvent) -> Bool {
         let flags = e.modifierFlags.intersection([.command, .shift, .option, .control])
         let chars = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        if e.keyCode == 49, flags.isEmpty, !isEditingText { // space: hold to move the area
+            spaceDown = true
+            return true
+        }
         if e.keyCode == 53 { // esc
             if !model.selection.isEmpty { model.selection = []; return true }
             root?.perform(.close)
