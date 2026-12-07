@@ -23,6 +23,13 @@ struct DictationSettingsSections: View {
                 Text(p == .local ? L("Baixe a IA local abaixo para usar essa transcrição.") : L("Conecte o %@ abaixo para usar essa transcrição.", p.name))
                     .font(.caption).foregroundStyle(.orange)
             }
+            Picker(L("Ouvir"), selection: $dict.audioSource) {
+                ForEach(DictationAudioSource.allCases) { Text($0.label).tag($0) }
+            }
+            if dict.audioSource != .mic {
+                Text(L("O som do Mac usa a permissão de Gravação de Tela. Funciona mesmo com fone de ouvido."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker(L("Idioma"), selection: $dict.language) {
                 ForEach(DictationLanguage.all) { Text($0.label).tag($0.code) }
             }

@@ -17,7 +17,7 @@ final class DictationController: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var mode: Mode = .dictate
-    @Published private(set) var levels: [CGFloat] = Array(repeating: 0, count: 24)
+    @Published private(set) var levels: [CGFloat] = Array(repeating: 0, count: 40)
     @Published private(set) var partial = ""
     @Published private(set) var handsFree = false
 
@@ -85,25 +85,28 @@ final class DictationController: ObservableObject {
         if settings.engine == .local || settings.effectivePolish == .local { LocalAI.shared.prewarm() }
 
         Task {
-            guard await Self.ensurePermissions(engine: settings.engine) else {
+            guard await Self.ensurePermissions(engine: settings.engine, source: settings.audioSource) else {
                 cancel()
                 return
             }
             guard phase == .listening else { return }
             do {
-                let r = AudioRecorder(engine: settings.engine, language: settings.language, terms: settings.termList)
+                let r = AudioRecorder(engine: settings.engine, source: settings.audioSource,
+                                      language: settings.language, terms: settings.termList)
                 r.onLevel = { [weak self] lv in
                     Task { @MainActor in self?.push(level: lv) }
                 }
                 r.onPartial = { [weak self] text in
                     Task { @MainActor in self?.partial = text }
                 }
-                try r.start()
+                try await r.start()
+                // Cancelled while the capture was starting.
+                guard phase == .listening else { r.stop(); r.discard(); return }
                 recorder = r
                 if settings.sounds { NSSound(named: "Tink")?.play() }
             } catch {
-                Diag.log("ditado: falha ao abrir o microfone: \(error)")
-                Toast.show(L("Não consegui abrir o microfone: %@", error.localizedDescription), symbol: "mic.slash", duration: 3)
+                Diag.log("ditado: falha ao começar a ouvir (\(settings.audioSource.rawValue)): \(error)")
+                Toast.show(L("Não consegui começar a ouvir: %@", error.localizedDescription), symbol: "mic.slash", duration: 3.5)
                 cancel()
             }
         }
@@ -156,7 +159,9 @@ final class DictationController: ObservableObject {
                 let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else {
                     self.done()
-                    Toast.show(L("Não ouvi nada. Fale mais perto do microfone."), symbol: "mic.slash", duration: 2.2)
+                    Toast.show(self.settings.audioSource == .system
+                               ? L("Não ouvi nada. Confira se o som está tocando no Mac.")
+                               : L("Não ouvi nada. Fale mais perto do microfone."), symbol: "mic.slash", duration: 2.2)
                     return
                 }
                 let output: String
@@ -238,14 +243,26 @@ final class DictationController: ObservableObject {
             let out = try await withTimeout(limit, name: p.shortName) {
                 try await AIClient.complete(p, key: key, model: model, system: system, user: user)
             }
-            Diag.log(String(format: "ditado: ajuste (%@ %@) em %.1f s", p.rawValue, model, Date().timeIntervalSince(t0)))
-            return DictationPrompts.stripWrappers(out)
+            let cleaned = DictationPrompts.stripWrappers(out)
+            let inWords = Self.wordCount(text), outWords = Self.wordCount(cleaned)
+            Diag.log(String(format: "ditado: ajuste (%@ %@) em %.1f s, %d → %d palavras", p.rawValue, model,
+                            Date().timeIntervalSince(t0), inWords, outWords))
+            // Removing fillers trims a little; losing a big part means the AI summarized: keep every word instead.
+            if inWords >= 12, Double(outWords) < Double(inWords) * 0.7 {
+                Diag.log("ditado: ajuste encurtou demais, colando a transcrição completa")
+                return text
+            }
+            return cleaned
         } catch {
             Diag.log(String(format: "ditado: ajuste (%@ %@) falhou em %.1f s: %@", p.rawValue, model, Date().timeIntervalSince(t0), "\(error)"))
             // The words were captured; better to paste them raw than lose them.
             Toast.show(L("%@ Colei o texto sem ajuste.", error.localizedDescription), symbol: "exclamationmark.triangle", duration: 3.5)
             return text
         }
+    }
+
+    private static func wordCount(_ s: String) -> Int {
+        s.split(whereSeparator: { $0.isWhitespace }).count
     }
 
     private func runCommand(instruction: String, target: NSRunningApplication?) async throws -> String {
@@ -281,8 +298,8 @@ final class DictationController: ObservableObject {
 
     // MARK: Permissions
 
-    static func ensurePermissions(engine: TranscriptionEngine) async -> Bool {
-        let mic = await AVCaptureDevice.requestAccess(for: .audio)
+    static func ensurePermissions(engine: TranscriptionEngine, source: DictationAudioSource) async -> Bool {
+        let mic = source == .system ? true : await AVCaptureDevice.requestAccess(for: .audio)
         guard mic else {
             Toast.show(L("Permita o microfone em Ajustes do Sistema › Privacidade › Microfone."), symbol: "mic.slash", duration: 3.5)
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
@@ -338,6 +355,8 @@ enum DictationPrompts {
 
             Regras:
             - Devolva apenas o texto final: sem comentários, sem aspas, sem rótulos, sem as tags.
+            - Nunca resuma, encurte nem omita frases ou ideias: tudo o que a pessoa disse precisa estar no texto final, \
+            por mais longo que seja. Você só limpa; não condensa.
             - Mantenha o idioma em que a pessoa falou. Nunca traduza.
             - Remova hesitações e vícios de fala (é, hã, hum, tipo, né, então assim, sabe) quando não acrescentam sentido.
             - Aplique as autocorreções: quando a pessoa se corrige ("não, quer dizer…", "melhor…", "aliás…"), fique só com a versão final.
@@ -361,6 +380,8 @@ enum DictationPrompts {
 
             Rules:
             - Return only the final text: no comments, no quotes, no labels, no tags.
+            - Never summarize, shorten or leave out sentences or ideas: everything the person said must be in the final \
+            text, however long it is. You only clean up; you do not condense.
             - Keep the text in the exact language the person spoke (English, Spanish or any other). Never translate it, \
             and never switch to the language of these instructions.
             - Remove hesitations and filler words (uh, um, like, you know, I mean; eh, este, o sea, pues, ¿sabes?) when they \
@@ -443,7 +464,8 @@ enum DictationPrompts {
 
 // MARK: - Audio
 
-/// Records the microphone: feeds Apple's recognizer and/or writes a 16 kHz mono WAV for the cloud.
+/// Records the microphone, the sound the Mac is playing, or both mixed: feeds Apple's recognizer
+/// and/or writes a 16 kHz mono WAV for the cloud.
 ///
 /// Apple's recognizer works in segments: after a pause it may end the task (`isFinal` or an error such as
 /// "no speech detected") or start the transcription over from scratch. Each finished segment is kept and,
@@ -455,7 +477,11 @@ final class AudioRecorder: @unchecked Sendable {
     private(set) var wavURL: URL?
 
     private let engineKind: TranscriptionEngine
+    private let source: DictationAudioSource
     private let engine = AVAudioEngine()
+    private var tapNode: AVAudioNode?
+    private var player: AVAudioPlayerNode?
+    private var systemTap: SystemAudioTap?
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
     private let outFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
@@ -475,8 +501,9 @@ final class AudioRecorder: @unchecked Sendable {
     private var isFinal = false
     private let lock = NSLock()
 
-    init(engine: TranscriptionEngine, language: String, terms: [String]) {
+    init(engine: TranscriptionEngine, source: DictationAudioSource, language: String, terms: [String]) {
         engineKind = engine
+        self.source = source
         contextualStrings = Array(terms.prefix(100))
         if engine == .apple {
             let locale = language == "auto" ? Locale.current : Locale(identifier: language)
@@ -489,11 +516,37 @@ final class AudioRecorder: @unchecked Sendable {
         return (stoppedAt ?? Date()).timeIntervalSince(started)
     }
 
-    func start() throws {
-        let input = engine.inputNode
-        let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
-            throw AIError(message: L("nenhum microfone encontrado"))
+    func start() async throws {
+        let inFormat: AVAudioFormat
+        let node: AVAudioNode
+        if source == .mic {
+            let input = engine.inputNode
+            inFormat = input.outputFormat(forBus: 0)
+            guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
+                throw AIError(message: L("nenhum microfone encontrado"))
+            }
+            node = input
+        } else {
+            // The Mac's sound comes in through a player node; a mixer joins it with the microphone
+            // (when chosen) and is what gets listened to. Nothing is played back: the output is muted.
+            inFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+            let mix = AVAudioMixerNode()
+            let player = AVAudioPlayerNode()
+            engine.attach(mix)
+            engine.attach(player)
+            engine.connect(mix, to: engine.mainMixerNode, format: inFormat)
+            engine.mainMixerNode.outputVolume = 0
+            engine.connect(player, to: mix, format: SystemAudioTap.format)
+            if source == .both {
+                let input = engine.inputNode
+                let micFormat = input.outputFormat(forBus: 0)
+                guard micFormat.sampleRate > 0, micFormat.channelCount > 0 else {
+                    throw AIError(message: L("nenhum microfone encontrado"))
+                }
+                engine.connect(input, to: mix, format: micFormat)
+            }
+            self.player = player
+            node = mix
         }
         if engineKind != .apple {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("copypaste-ditado-\(UUID().uuidString).wav")
@@ -509,11 +562,24 @@ final class AudioRecorder: @unchecked Sendable {
             guard recognizer.isAvailable else { throw AIError(message: L("o reconhecimento de fala da Apple não está disponível agora")) }
             startRecognitionTask()
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
+        node.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
             self?.handle(buffer)
         }
+        tapNode = node
         engine.prepare()
         try engine.start()
+        if let player {
+            player.play()
+            let tap = SystemAudioTap { [weak player] buffer in player?.scheduleBuffer(buffer) }
+            do {
+                try await tap.start()
+            } catch {
+                stop()
+                discard()
+                throw error
+            }
+            systemTap = tap
+        }
         started = Date()
     }
 
@@ -634,7 +700,10 @@ final class AudioRecorder: @unchecked Sendable {
         stoppedAt = Date()
         let req = request
         lock.unlock()
-        engine.inputNode.removeTap(onBus: 0)
+        systemTap?.stop()
+        systemTap = nil
+        tapNode?.removeTap(onBus: 0)
+        player?.stop()
         engine.stop()
         req?.endAudio()
         file = nil // closes the WAV
@@ -736,10 +805,11 @@ struct DictationPillView: View {
                     HStack(spacing: 2.5) {
                         ForEach(Array(controller.levels.enumerated()), id: \.offset) { _, v in
                             Capsule().fill(Color.white.opacity(0.9))
-                                .frame(width: 3, height: 4 + v * 22)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 4 + v * 22)
                         }
                     }
-                    .frame(height: 26)
+                    .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)
                     .animation(.easeOut(duration: 0.08), value: controller.levels)
                     Text(hint).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 case .processing(let what):

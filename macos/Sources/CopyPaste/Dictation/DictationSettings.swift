@@ -23,6 +23,19 @@ enum TranscriptionEngine: String, CaseIterable, Identifiable {
 }
 
 /// How much the AI reworks what was said.
+/// What dictation listens to.
+enum DictationAudioSource: String, CaseIterable, Identifiable {
+    case mic, system, both
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .mic: return L("Microfone")
+        case .system: return L("Som do Mac (áudios do WhatsApp, vídeos…)")
+        case .both: return L("Microfone e som do Mac")
+        }
+    }
+}
+
 enum DictationStyle: String, CaseIterable, Identifiable {
     case natural, formal, casual, literal
     var id: String { rawValue }
@@ -79,6 +92,7 @@ final class DictationSettings: ObservableObject {
     /// AI that cleans up the text (nil = no cleanup).
     @Published var polishProvider: AIProvider? { didSet { d.set(polishProvider?.rawValue ?? "", forKey: "dict.polish") } }
     @Published var terms: String { didSet { d.set(terms, forKey: "dict.terms") } }
+    @Published var audioSource: DictationAudioSource { didSet { d.set(audioSource.rawValue, forKey: "dict.source") } }
     @Published var sounds: Bool { didSet { d.set(sounds, forKey: "dict.sounds") } }
     @Published var useAppContext: Bool { didSet { d.set(useAppContext, forKey: "dict.appContext") } }
 
@@ -104,6 +118,7 @@ final class DictationSettings: ObservableObject {
         polishProvider = AIProvider(rawValue: d.string(forKey: "dict.polish") ?? "")
         terms = d.string(forKey: "dict.terms") ?? ""
         sounds = d.bool(forKey: "dict.sounds")
+        audioSource = DictationAudioSource(rawValue: d.string(forKey: "dict.source") ?? "") ?? .mic
         useAppContext = d.bool(forKey: "dict.appContext")
         connected = Set(AIProvider.cloud.filter { AIKeys.get($0) != nil })
         for p in AIProvider.cloud {
