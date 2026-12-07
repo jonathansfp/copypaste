@@ -444,6 +444,11 @@ enum DictationPrompts {
 // MARK: - Audio
 
 /// Records the microphone: feeds Apple's recognizer and/or writes a 16 kHz mono WAV for the cloud.
+///
+/// Apple's recognizer works in segments: after a pause it may end the task (`isFinal` or an error such as
+/// "no speech detected") or start the transcription over from scratch. Each finished segment is kept and,
+/// while the recording goes on, a new recognition task is opened, so long audio with pauses (a WhatsApp
+/// voice message, for example) comes out whole instead of only the last word or phrase.
 final class AudioRecorder: @unchecked Sendable {
     var onLevel: ((Float) -> Void)?
     var onPartial: ((String) -> Void)?
@@ -458,30 +463,31 @@ final class AudioRecorder: @unchecked Sendable {
     private var stoppedAt: Date?
 
     private var recognizer: SFSpeechRecognizer?
+    private let contextualStrings: [String]
+    // Guarded by `lock`.
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private let lock = NSLock()
-    private var latestText = ""
+    private var generation = 0
+    private var committed = ""   // segments already finished
+    private var segment = ""     // text of the segment in progress
+    private var segmentStarted = Date()
     private var finalContinuation: CheckedContinuation<String, Never>?
     private var isFinal = false
+    private let lock = NSLock()
 
     init(engine: TranscriptionEngine, language: String, terms: [String]) {
         engineKind = engine
+        contextualStrings = Array(terms.prefix(100))
         if engine == .apple {
             let locale = language == "auto" ? Locale.current : Locale(identifier: language)
-            let r = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
-            recognizer = r
-            let req = SFSpeechAudioBufferRecognitionRequest()
-            req.shouldReportPartialResults = true
-            req.addsPunctuation = true
-            req.taskHint = .dictation
-            if r?.supportsOnDeviceRecognition == true { req.requiresOnDeviceRecognition = true }
-            req.contextualStrings = Array(terms.prefix(100))
-            request = req
+            recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
         }
     }
 
-    var duration: TimeInterval { (stoppedAt ?? Date()).timeIntervalSince(started) }
+    var duration: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return (stoppedAt ?? Date()).timeIntervalSince(started)
+    }
 
     func start() throws {
         let input = engine.inputNode
@@ -499,18 +505,9 @@ final class AudioRecorder: @unchecked Sendable {
             converter = AVAudioConverter(from: inFormat, to: outFormat)
             wavURL = url
         }
-        if let recognizer, let request {
+        if let recognizer {
             guard recognizer.isAvailable else { throw AIError(message: L("o reconhecimento de fala da Apple não está disponível agora")) }
-            task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                guard let self else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    self.lock.lock(); self.latestText = text; self.lock.unlock()
-                    self.onPartial?(text)
-                    if result.isFinal { self.resolveFinal() }
-                }
-                if error != nil { self.resolveFinal() }
-            }
+            startRecognitionTask()
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
             self?.handle(buffer)
@@ -520,8 +517,95 @@ final class AudioRecorder: @unchecked Sendable {
         started = Date()
     }
 
+    /// Opens a recognition task for the next segment of speech.
+    private func startRecognitionTask() {
+        guard let recognizer else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.addsPunctuation = true
+        req.taskHint = .dictation
+        if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        req.contextualStrings = contextualStrings
+
+        lock.lock()
+        // Stopped between segments: nothing more will come, so hand over what was heard.
+        guard stoppedAt == nil else { lock.unlock(); resolveFinal(); return }
+        generation += 1
+        let gen = generation
+        request = req
+        segmentStarted = Date()
+        lock.unlock()
+
+        let t = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            self?.handleRecognition(result: result, error: error, generation: gen)
+        }
+        lock.lock()
+        if gen == generation { task = t } else { t.cancel() }
+        lock.unlock()
+    }
+
+    private func handleRecognition(result: SFSpeechRecognitionResult?, error: Error?, generation gen: Int) {
+        lock.lock()
+        guard gen == generation else { lock.unlock(); return }
+        var full: String?
+        if let result {
+            let text = result.bestTranscription.formattedString
+            // The recognizer sometimes starts over after a pause inside the same task: keep what came before.
+            if Self.looksLikeRestart(previous: segment, new: text) {
+                committed = Self.join(committed, segment)
+            }
+            segment = text
+            full = Self.join(committed, segment)
+        }
+        lock.unlock()
+        if let full { onPartial?(full) }
+
+        if result?.isFinal == true || error != nil {
+            finishSegment(generation: gen, failedEarly: result == nil && error != nil)
+        }
+    }
+
+    /// Ends the current segment: keeps its text and, if still recording, listens for the next one.
+    private func finishSegment(generation gen: Int, failedEarly: Bool) {
+        lock.lock()
+        guard gen == generation else { lock.unlock(); return }
+        committed = Self.join(committed, segment)
+        segment = ""
+        let recording = stoppedAt == nil
+        let quick = Date().timeIntervalSince(segmentStarted) < 0.5
+        lock.unlock()
+
+        guard recording else { resolveFinal(); return }
+        // An error right after opening (e.g. no speech yet) would otherwise loop without pause.
+        let delay: Double = failedEarly && quick ? 0.3 : 0
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.startRecognitionTask()
+        }
+    }
+
+    private static func join(_ a: String, _ b: String) -> String {
+        let x = a.trimmingCharacters(in: .whitespacesAndNewlines)
+        let y = b.trimmingCharacters(in: .whitespacesAndNewlines)
+        if x.isEmpty { return y }
+        if y.isEmpty { return x }
+        return x + " " + y
+    }
+
+    /// A partial result that is shorter and no longer begins like the previous one means the
+    /// recognizer dropped the earlier words; an ordinary revision keeps the same opening.
+    private static func looksLikeRestart(previous: String, new: String) -> Bool {
+        let p = previous.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = new.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !n.isEmpty, n.count < p.count else { return false }
+        let firstWord = n.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).first.map(String.init) ?? n
+        return !p.hasPrefix(firstWord)
+    }
+
     private func handle(_ buffer: AVAudioPCMBuffer) {
-        request?.append(buffer)
+        lock.lock()
+        let req = request
+        lock.unlock()
+        req?.append(buffer)
         if let ch = buffer.floatChannelData?[0] {
             let n = Int(buffer.frameLength)
             var sum: Float = 0
@@ -545,20 +629,23 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     func stop() {
-        guard stoppedAt == nil else { return }
+        lock.lock()
+        guard stoppedAt == nil else { lock.unlock(); return }
         stoppedAt = Date()
+        let req = request
+        lock.unlock()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        request?.endAudio()
+        req?.endAudio()
         file = nil // closes the WAV
     }
 
-    /// Waits a moment for Apple's final result, then returns the best text heard.
+    /// Waits a moment for Apple's final result, then returns everything heard.
     func finalAppleText() async -> String {
         let text: String = await withCheckedContinuation { c in
             lock.lock()
             if isFinal || task == nil {
-                let t = latestText
+                let t = Self.join(committed, segment)
                 lock.unlock()
                 c.resume(returning: t)
                 return
@@ -567,7 +654,7 @@ final class AudioRecorder: @unchecked Sendable {
             lock.unlock()
             DispatchQueue.global().asyncAfter(deadline: .now() + 4) { [weak self] in self?.resolveFinal() }
         }
-        task?.cancel()
+        cancelTask()
         return text
     }
 
@@ -576,13 +663,22 @@ final class AudioRecorder: @unchecked Sendable {
         isFinal = true
         let c = finalContinuation
         finalContinuation = nil
-        let t = latestText
+        let t = Self.join(committed, segment)
         lock.unlock()
         c?.resume(returning: t)
     }
 
+    private func cancelTask() {
+        lock.lock()
+        generation += 1 // late callbacks from the cancelled task are ignored
+        let t = task
+        task = nil
+        lock.unlock()
+        t?.cancel()
+    }
+
     func discard() {
-        task?.cancel()
+        cancelTask()
         if let wavURL { try? FileManager.default.removeItem(at: wavURL) }
         wavURL = nil
     }
